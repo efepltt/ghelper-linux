@@ -1,0 +1,9 @@
+/* Allow active local desktop admin users to invoke the hardened ghelper-helper without repeated password prompts. */
+polkit.addRule(function(action, subject) {
+    if (action.id == "com.ghelper.linux.helper" &&
+        subject.active &&
+        subject.local &&
+        subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});

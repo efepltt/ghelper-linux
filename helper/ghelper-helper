@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""
+Hardened privileged helper for G-Helper Linux v2.0.
+Installed at /usr/local/libexec/ghelper-helper (root:root, 0755).
+Prefers modern Linux 7.0+ asus-armoury (/sys/class/firmware-attributes/asus-armoury)
+with automatic fallback to legacy /sys/devices/platform/asus-nb-wmi.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import sys
+from pathlib import Path
+
+ASUS_ARMOURY = Path("/sys/class/firmware-attributes/asus-armoury/attributes")
+ASUS_WMI = Path("/sys/devices/platform/asus-nb-wmi")
+KBD_LED = Path("/sys/class/leds/asus::kbd_backlight")
+PLATFORM_PROFILE = Path("/sys/firmware/acpi/platform_profile")
+POWER_SUPPLY = Path("/sys/class/power_supply")
+HWMON_DIR = Path("/sys/class/hwmon")
+CPU_BOOST_GLOBAL = Path("/sys/devices/system/cpu/cpufreq/boost")
+CPU_DIR = Path("/sys/devices/system/cpu")
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def write_sysfs(path: Path, value: str) -> None:
+    if not path.exists():
+        fail(f"Donanım arayüzü bulunamadı: {path}")
+    try:
+        path.write_text(f"{value}\n", encoding="utf-8")
+    except OSError as e:
+        fail(f"Yazma hatası ({path.name}): {e}")
+
+
+def read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def resolve_asus_attr(armoury_name: str, wmi_name: str) -> Path:
+    arm = ASUS_ARMOURY / armoury_name / "current_value"
+    if arm.exists():
+        return arm
+    return ASUS_WMI / wmi_name
+
+
+def attr_bounds(armoury_name: str, default_lo: int, default_hi: int) -> tuple[int, int]:
+    lo = read_int(ASUS_ARMOURY / armoury_name / "min_value")
+    hi = read_int(ASUS_ARMOURY / armoury_name / "max_value")
+    return (lo if lo is not None else default_lo, hi if hi is not None else default_hi)
+
+
+def find_hwmon(target: str) -> Path | None:
+    for d in sorted(HWMON_DIR.glob("hwmon*")):
+        try:
+            if (d / "name").read_text(encoding="utf-8").strip() == target:
+                return d
+        except Exception:
+            continue
+    return None
+
+
+def find_battery_threshold() -> Path | None:
+    for bat in sorted(POWER_SUPPLY.glob("BAT*")):
+        p = bat / "charge_control_end_threshold"
+        if p.exists():
+            return p
+    return None
+
+
+def parse_int(raw: str, lo: int, hi: int, name: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError:
+        fail(f"Geçersiz tam sayı ({name}): {raw}")
+    if not (lo <= val <= hi):
+        fail(f"Aralık dışı ({name}): {val} (izin verilen: {lo}..{hi})")
+    return val
+
+
+def clamp_int(raw: str, lo: int, hi: int, name: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError:
+        fail(f"Geçersiz tam sayı ({name}): {raw}")
+    return max(lo, min(hi, val))
+
+
+def cmd_set_profile(args: list[str]) -> None:
+    if len(args) != 1 or args[0] not in ("quiet", "balanced", "performance"):
+        fail("Kullanım: set-profile <quiet|balanced|performance>")
+    write_sysfs(PLATFORM_PROFILE, args[0])
+    print(f"Profil ayarlandı: {args[0]}")
+
+
+def cmd_set_battery_limit(args: list[str]) -> None:
+    if len(args) != 1:
+        fail("Kullanım: set-battery-limit <40..100>")
+    limit = parse_int(args[0], 40, 100, "battery_limit")
+    target = find_battery_threshold()
+    if not target:
+        fail("Batarya şarj sınırı arayüzü bulunamadı.")
+    write_sysfs(target, str(limit))
+    print(f"Batarya şarj sınırı %{limit} olarak ayarlandı.")
+
+
+def cmd_set_panel_od(args: list[str]) -> None:
+    if len(args) != 1:
+        fail("Kullanım: set-panel-od <0|1>")
+    val = parse_int(args[0], 0, 1, "panel_od")
+    write_sysfs(resolve_asus_attr("panel_overdrive", "panel_od"), str(val))
+    print(f"Panel Overdrive: {'Açık' if val else 'Kapalı'}")
+
+
+def cmd_set_cpu_boost(args: list[str]) -> None:
+    if len(args) != 1:
+        fail("Kullanım: set-cpu-boost <0|1>")
+    val = parse_int(args[0], 0, 1, "cpu_boost")
+    if CPU_BOOST_GLOBAL.exists():
+        write_sysfs(CPU_BOOST_GLOBAL, str(val))
+    else:
+        targets = sorted(CPU_DIR.glob("cpu[0-9]*/cpufreq/boost"))
+        if not targets:
+            fail("CPU Boost sysfs arayüzü bulunamadı.")
+        for p in targets:
+            write_sysfs(p, str(val))
+    print(f"CPU Boost: {'Açık' if val else 'Kapalı (Serin)'}")
+
+
+def cmd_set_kbd_brightness(args: list[str]) -> None:
+    if len(args) != 1:
+        fail("Kullanım: set-kbd-brightness <0..3>")
+    max_b = read_int(KBD_LED / "max_brightness") or 3
+    val = parse_int(args[0], 0, max_b, "brightness")
+    write_sysfs(KBD_LED / "brightness", str(val))
+    print(f"Klavye parlaklığı: {val}")
+
+
+def cmd_set_kbd_rgb(args: list[str]) -> None:
+    if len(args) != 6:
+        fail("Kullanım: set-kbd-rgb <cmd:0|1> <mode> <r> <g> <b> <speed:0..2>")
+    cmd = parse_int(args[0], 0, 1, "cmd")
+    mode = parse_int(args[1], 0, 12, "mode")
+    r = parse_int(args[2], 0, 255, "red")
+    g = parse_int(args[3], 0, 255, "green")
+    b = parse_int(args[4], 0, 255, "blue")
+    speed = parse_int(args[5], 0, 2, "speed")
+    write_sysfs(KBD_LED / "kbd_rgb_mode", f"{cmd} {mode} {r} {g} {b} {speed}")
+    print(f"Klavye RGB güncellendi: mode={mode} rgb=({r},{g},{b}) speed={speed}")
+
+
+def cmd_set_kbd_state(args: list[str]) -> None:
+    if len(args) != 5:
+        fail("Kullanım: set-kbd-state <cmd:0|1> <boot> <awake> <sleep> <shutdown>")
+    vals = [parse_int(a, 0, 1, f"arg{i}") for i, a in enumerate(args)]
+    write_sysfs(KBD_LED / "kbd_rgb_state", " ".join(str(v) for v in vals))
+    print("Klavye güç durumu ışık ayarları güncellendi.")
+
+
+def cmd_set_ppt(args: list[str]) -> None:
+    if len(args) != 3:
+        fail("Kullanım: set-ppt <pl1_spl> <pl2_sppt> <fppt>")
+    lo1, hi1 = attr_bounds("ppt_pl1_spl", 15, 90)
+    lo2, hi2 = attr_bounds("ppt_pl2_sppt", 15, 115)
+    lo3, hi3 = attr_bounds("ppt_pl3_fppt", 15, 115)
+
+    raw1 = clamp_int(args[0], min(lo1, hi1), max(lo1, hi1), "ppt_pl1_spl")
+    raw2 = clamp_int(args[1], min(lo2, hi2), max(lo2, hi2), "ppt_pl2_sppt")
+    raw3 = clamp_int(args[2], min(lo3, hi3), max(lo3, hi3), "ppt_pl3_fppt")
+
+    eff_hi1 = hi1
+    if lo2 < hi2:
+        eff_hi1 = min(eff_hi1, hi2)
+    if lo3 < hi3:
+        eff_hi1 = min(eff_hi1, hi3)
+    eff_hi1 = max(lo1, eff_hi1)
+
+    pl1 = max(lo1, min(eff_hi1, raw1)) if lo1 < hi1 else lo1
+    pl2_lo = min(max(lo2, pl1), hi2)
+    pl2 = max(pl2_lo, min(hi2, raw2)) if lo2 < hi2 else lo2
+    fppt_lo = min(max(lo3, pl2), hi3)
+    fppt = max(fppt_lo, min(hi3, raw3)) if lo3 < hi3 else lo3
+
+    applied: list[str] = []
+    for arm_name, wmi_name, lo, hi, val, label in (
+        ("ppt_pl1_spl", "ppt_pl1_spl", lo1, hi1, pl1, "SPL"),
+        ("ppt_pl2_sppt", "ppt_pl2_sppt", lo2, hi2, pl2, "sPPT"),
+        ("ppt_pl3_fppt", "ppt_fppt", lo3, hi3, fppt, "fPPT"),
+    ):
+        p = resolve_asus_attr(arm_name, wmi_name)
+        if p.exists() and lo < hi:
+            write_sysfs(p, str(val))
+            applied.append(f"{label}={val}W")
+    print(f"CPU TDP ayarlandı: {', '.join(applied) if applied else 'Kilitli'}")
+
+
+def cmd_set_nvidia_limits(args: list[str]) -> None:
+    if len(args) != 2:
+        fail("Kullanım: set-nvidia-limits <boost> <temp>")
+    lo_b, hi_b = attr_bounds("nv_dynamic_boost", 5, 25)
+    lo_t, hi_t = attr_bounds("nv_temp_target", 75, 87)
+    p_b = resolve_asus_attr("nv_dynamic_boost", "nv_dynamic_boost")
+    p_t = resolve_asus_attr("nv_temp_target", "nv_temp_target")
+    applied = []
+    if p_b.exists() and lo_b < hi_b:
+        boost = clamp_int(args[0], lo_b, hi_b, "nv_dynamic_boost")
+        write_sysfs(p_b, str(boost))
+        applied.append(f"Boost={boost}W")
+    if p_t.exists() and lo_t < hi_t:
+        temp = clamp_int(args[1], lo_t, hi_t, "nv_temp_target")
+        write_sysfs(p_t, str(temp))
+        applied.append(f"Hedef={temp}°C")
+    print(f"NVIDIA limitleri: {', '.join(applied) if applied else 'Pilde kilitli'}")
+
+
+def cmd_set_fan_curve(args: list[str]) -> None:
+    if len(args) < 2 or args[0] not in ("cpu", "gpu"):
+        fail("Kullanım: set-fan-curve <cpu|gpu> <1|2> [t1:pwm1 ... t8:pwm8]")
+    hwmon = find_hwmon("asus_custom_fan_curve")
+    if not hwmon:
+        fail("asus_custom_fan_curve donanım arayüzü bulunamadı.")
+    idx = "1" if args[0] == "cpu" else "2"
+    mode = parse_int(args[1], 1, 2, "pwm_enable")
+    if mode == 2:
+        write_sysfs(hwmon / f"pwm{idx}_enable", "2")
+        print(f"{args[0].upper()} fanı otomatik (EC) moda alındı.")
+        return
+
+    pts = args[2:]
+    if len(pts) != 8:
+        fail("Özel fan eğrisi için tam 8 nokta (temp:pwm) gereklidir.")
+    parsed: list[tuple[int, int]] = []
+    prev_t = 0
+    prev_p = 0
+    for i, item in enumerate(pts, 1):
+        if ":" not in item:
+            fail(f"Geçersiz nokta formatı: {item}")
+        t_str, p_str = item.split(":", 1)
+        t = parse_int(t_str, 30, 105, f"temp{i}")
+        p = parse_int(p_str, 0, 255, f"pwm{i}")
+        t = max(t, prev_t)
+        p = max(p, prev_p)
+        prev_t, prev_p = t, p
+        parsed.append((t, p))
+
+    for i, (t, p) in enumerate(parsed, 1):
+        write_sysfs(hwmon / f"pwm{idx}_auto_point{i}_temp", str(t))
+        write_sysfs(hwmon / f"pwm{idx}_auto_point{i}_pwm", str(p))
+    write_sysfs(hwmon / f"pwm{idx}_enable", "1")
+    print(f"{args[0].upper()} özel fan eğrisi etkinleştirildi.")
+
+
+def cmd_set_gpu_mode(args: list[str]) -> None:
+    if len(args) != 1 or args[0] not in ("eco", "standard", "ultimate"):
+        fail("Kullanım: set-gpu-mode <eco|standard|ultimate>")
+    mode = args[0]
+    mux_path = resolve_asus_attr("gpu_mux_mode", "gpu_mux_mode")
+    dgpu_path = resolve_asus_attr("dgpu_disable", "dgpu_disable")
+    cur_mux = read_int(mux_path)
+
+    if mode == "eco":
+        if cur_mux == 0:
+            fail(
+                "Güvenlik kilidi: MUX şu an Ultimate (RTX 4060 direkt) modunda! "
+                "Önce Standard moda geçip bilgisayarı yeniden başlatın, ardından Eco modunu açın."
+            )
+        write_sysfs(dgpu_path, "1")
+        print("Eco modu ayarlandı (RTX 4060 devre dışı). Etkinleşmesi için yeniden başlatın.")
+    elif mode == "standard":
+        if dgpu_path.exists():
+            write_sysfs(dgpu_path, "0")
+        if mux_path.exists():
+            write_sysfs(mux_path, "1")
+        print("Standard (Hibrit) mod ayarlandı. MUX değişikliği için yeniden başlatın.")
+    elif mode == "ultimate":
+        if dgpu_path.exists():
+            write_sysfs(dgpu_path, "0")
+        if mux_path.exists():
+            write_sysfs(mux_path, "0")
+        print("Ultimate (Sadece RTX 4060) mod ayarlandı. MUX değişikliği için yeniden başlatın.")
+
+
+def cmd_apply_saved(args: list[str]) -> None:
+    """Safely apply persisted user settings on boot/resume (each block is isolated)."""
+    if len(args) != 1:
+        fail("Kullanım: apply-saved <username>")
+    username = args[0]
+    if not username.replace("-", "").replace("_", "").isalnum():
+        fail("Geçersiz kullanıcı adı.")
+    try:
+        home_dir = Path(pwd.getpwnam(username).pw_dir)
+    except KeyError:
+        fail(f"Kullanıcı bulunamadı: {username}")
+
+    cfg_path = home_dir / ".config" / "ghelper-linux" / "config.json"
+    if not cfg_path.exists():
+        print("Kayıtlı yapılandırma bulunamadı, atlanıyor.")
+        return
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        fail(f"Yapılandırma okunamadı: {e}")
+
+    warnings: list[str] = []
+
+    def run_isolated(step_name: str, fn) -> None:
+        try:
+            fn()
+        except SystemExit as e:
+            if e.code not in (0, None):
+                warnings.append(f"{step_name}: çıkış kodu {e.code}")
+        except Exception as e:
+            warnings.append(f"{step_name}: {e}")
+
+    # 1. Battery charge limit
+    def apply_battery() -> None:
+        bat_limit = cfg.get("battery_limit")
+        if isinstance(bat_limit, int) and 40 <= bat_limit <= 100:
+            target = find_battery_threshold()
+            if target:
+                write_sysfs(target, str(bat_limit))
+
+    run_isolated("battery_limit", apply_battery)
+
+    # 2. Panel Overdrive
+    def apply_panel_od() -> None:
+        panel_od = cfg.get("panel_od")
+        od_path = resolve_asus_attr("panel_overdrive", "panel_od")
+        if isinstance(panel_od, int) and panel_od in (0, 1) and od_path.exists():
+            write_sysfs(od_path, str(panel_od))
+
+    run_isolated("panel_od", apply_panel_od)
+
+    # 3. Active profile settings (CPU Boost + optional TDP + optional NVIDIA limits)
+    cur_prof = "balanced"
+    if PLATFORM_PROFILE.exists():
+        try:
+            cur_prof = PLATFORM_PROFILE.read_text(encoding="utf-8").strip() or "balanced"
+        except Exception:
+            pass
+
+    prof_cfg = cfg.get("profile_settings", {}).get(cur_prof, {})
+    if not isinstance(prof_cfg, dict):
+        prof_cfg = {}
+
+    def apply_boost() -> None:
+        cpu_boost = prof_cfg.get("cpu_boost", cfg.get("cpu_boost"))
+        if isinstance(cpu_boost, bool) and CPU_BOOST_GLOBAL.exists():
+            write_sysfs(CPU_BOOST_GLOBAL, "1" if cpu_boost else "0")
+
+    run_isolated("cpu_boost", apply_boost)
+
+    if prof_cfg.get("apply_power"):
+        if all(isinstance(prof_cfg.get(k), int) for k in ("pl1_spl", "pl2_sppt", "fppt")):
+            run_isolated(
+                "ppt",
+                lambda: cmd_set_ppt([str(prof_cfg["pl1_spl"]), str(prof_cfg["pl2_sppt"]), str(prof_cfg["fppt"])]),
+            )
+        if all(isinstance(prof_cfg.get(k), int) for k in ("nv_dynamic_boost", "nv_temp_target")):
+            run_isolated(
+                "nvidia_limits",
+                lambda: cmd_set_nvidia_limits([str(prof_cfg["nv_dynamic_boost"]), str(prof_cfg["nv_temp_target"])]),
+            )
+
+    # 4. Keyboard RGB & brightness
+    def apply_kbd() -> None:
+        kbd = cfg.get("kbd")
+        if isinstance(kbd, dict) and KBD_LED.exists():
+            br = kbd.get("brightness")
+            if isinstance(br, int) and 0 <= br <= 3:
+                write_sysfs(KBD_LED / "brightness", str(br))
+            if all(isinstance(kbd.get(k), int) for k in ("mode", "red", "green", "blue", "speed")):
+                m = max(0, min(12, kbd["mode"]))
+                r = max(0, min(255, kbd["red"]))
+                g = max(0, min(255, kbd["green"]))
+                b = max(0, min(255, kbd["blue"]))
+                s = max(0, min(2, kbd["speed"]))
+                write_sysfs(KBD_LED / "kbd_rgb_mode", f"1 {m} {r} {g} {b} {s}")
+
+    run_isolated("kbd", apply_kbd)
+
+    # 5. Active profile custom fan curves
+    curves = cfg.get("fan_curves", {}).get(cur_prof, {})
+    if isinstance(curves, dict) and curves.get("enabled"):
+        for fan_key in ("cpu", "gpu"):
+            pts = curves.get(fan_key, [])
+            if isinstance(pts, list) and len(pts) == 8:
+                encoded = [f"{int(t)}:{max(0, min(255, round(int(p) * 255 / 100)))}" for t, p in pts]
+                run_isolated(f"fan_curve_{fan_key}", lambda fk=fan_key, enc=encoded: cmd_set_fan_curve([fk, "1", *enc]))
+
+    if warnings:
+        print("Kısmi uyarılar: " + "; ".join(warnings), file=sys.stderr)
+    print("Kayıtlı G-Helper Linux ayarları uygulandı.")
+
+
+COMMANDS = {
+    "set-profile": cmd_set_profile,
+    "set-battery-limit": cmd_set_battery_limit,
+    "set-panel-od": cmd_set_panel_od,
+    "set-cpu-boost": cmd_set_cpu_boost,
+    "set-kbd-brightness": cmd_set_kbd_brightness,
+    "set-kbd-rgb": cmd_set_kbd_rgb,
+    "set-kbd-state": cmd_set_kbd_state,
+    "set-ppt": cmd_set_ppt,
+    "set-nvidia-limits": cmd_set_nvidia_limits,
+    "set-fan-curve": cmd_set_fan_curve,
+    "set-gpu-mode": cmd_set_gpu_mode,
+    "apply-saved": cmd_apply_saved,
+}
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        fail("Bu yardımcı root yetkisiyle (pkexec/systemd) çalıştırılmalıdır.")
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        fail(f"Bilinmeyen komut. Desteklenenler: {', '.join(COMMANDS)}")
+    COMMANDS[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

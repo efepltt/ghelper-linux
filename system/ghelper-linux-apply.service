@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply saved G-Helper Linux ASUS hardware settings
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ghelper-helper apply-saved __TARGET_USER__
+
+[Install]
+WantedBy=multi-user.target
